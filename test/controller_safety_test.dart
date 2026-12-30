@@ -60,7 +60,7 @@ void main() {
           );
 
       expect(saved, isTrue);
-      expect(timeline, ['ssh-test', 'save-profile', 'update-password']);
+      expect(timeline, ['ssh-test', 'commit-connection']);
       expect(store.savedProfiles, [_passwordProfile]);
       expect(store.passwordUpdates.single.kind, SecretUpdateKind.replace);
       expect(container.read(controllerProvider).status, ServerStatus.online);
@@ -183,13 +183,20 @@ class _AuditNetwork implements NetworkGateway {
   var reachabilityChecks = 0;
 
   @override
-  Future<bool> isReachable(ServerProfile profile) async {
+  Future<bool> isReachable(
+    ServerProfile profile, {
+    Duration timeout = PowerTiming.probe,
+  }) async {
     reachabilityChecks++;
     return online;
   }
 
   @override
-  Future<void> wake(ServerProfile profile) async {}
+  Future<void> wake(
+    ServerProfile profile, {
+    required CancelCheck isCancelled,
+    required void Function() onSent,
+  }) async {}
 }
 
 /// SSH fake that can block, fail, and record ordering without handling secrets.
@@ -204,10 +211,12 @@ class _AuditSsh implements SshGateway {
   var poweroffCalls = 0;
 
   @override
-  Future<void> test(
+  Future<HostKeyTrust> test(
     ServerProfile profile,
     SshCredentials credentials, {
     required Future<bool> Function(String fingerprint) onUnknownHostKey,
+    required CancelCheck isCancelled,
+    bool draft = false,
   }) async {
     testCalls++;
     timeline.add('ssh-test');
@@ -215,6 +224,11 @@ class _AuditSsh implements SshGateway {
     if (gate != null) await gate.future;
     final error = testError;
     if (error != null) throw error;
+    return HostKeyTrust(
+      scope: '${profile.host.toLowerCase()}:${profile.sshPort}',
+      algorithm: 'ssh-ed25519',
+      fingerprint: 'SHA256:test',
+    );
   }
 
   @override
@@ -222,6 +236,8 @@ class _AuditSsh implements SshGateway {
     ServerProfile profile,
     SshCredentials credentials, {
     required Future<bool> Function(String fingerprint) onUnknownHostKey,
+    required CancelCheck isCancelled,
+    required void Function() onDispatch,
   }) async {
     poweroffCalls++;
   }
@@ -232,6 +248,7 @@ class _AuditSsh implements SshGateway {
     SshCredentials credentials, {
     required String broadcast,
     required Future<bool> Function(String fingerprint) onUnknownHostKey,
+    required CancelCheck isCancelled,
   }) async => throw UnimplementedError();
 }
 
@@ -250,17 +267,10 @@ class _AuditStore implements ProfileStore {
   Future<void> addDiagnostic(DiagnosticEvent event) async => events.add(event);
 
   @override
-  Future<void> clearHostKey() async {}
-
-  @override
   Future<void> deleteConnection() async {}
 
   @override
   Future<List<DiagnosticEvent>> diagnostics() async => List.of(events);
-
-  @override
-  Future<bool> hasPassword() async =>
-      storedPassword != null && storedPassword!.isNotEmpty;
 
   @override
   Future<HostKeyTrust?> hostKeyFor(ServerProfile profile) async => null;
@@ -276,22 +286,20 @@ class _AuditStore implements ProfileStore {
   Future<String?> privateKey() async => null;
 
   @override
-  Future<void> savePrivateKey(String? pem) async {}
+  Future<void> saveWakeSettings(ServerProfile profile) async {}
 
   @override
-  Future<void> saveProfile(ServerProfile profile) async {
-    timeline.add('save-profile');
+  Future<void> commitConnection(
+    ServerProfile profile,
+    String credential,
+    HostKeyTrust trust,
+  ) async {
+    timeline.add('commit-connection');
     savedProfiles.add(profile);
+    passwordUpdates.add(SecretUpdate.replace(credential));
+    storedPassword = credential;
   }
 
   @override
   Future<void> trustHostKey(ServerProfile profile, HostKeyTrust trust) async {}
-
-  @override
-  Future<void> updatePassword(SecretUpdate update) async {
-    timeline.add('update-password');
-    passwordUpdates.add(update);
-    if (update.kind == SecretUpdateKind.replace) storedPassword = update.value;
-    if (update.kind == SecretUpdateKind.delete) storedPassword = null;
-  }
 }

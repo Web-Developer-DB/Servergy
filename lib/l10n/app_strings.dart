@@ -424,4 +424,57 @@ const _english = <String, String>{
       'The saved SSH password is missing. Add it again in Settings.',
   'Gib ein SSH-Passwort ein, damit die Verbindung geprüft werden kann.':
       'Enter an SSH password so the connection can be checked.',
+  'Die Serversuche konnte nicht gestartet werden. Gib die Adresse manuell ein.':
+      'Server discovery could not start. Enter the address manually.',
+  'Die gespeicherte Verbindung konnte nicht geladen werden.':
+      'The saved connection could not be loaded.',
+  'WOL-Erkennung abgebrochen.': 'Wake-on-LAN detection cancelled.',
+  'Wake-on-LAN-Daten wurden erkannt. Prüfe sie vor dem Speichern.':
+      'Wake-on-LAN settings detected. Review them before saving.',
+  'Wake-on-LAN wurde nicht eingerichtet.': 'Wake-on-LAN was not configured.',
+  'Wake-on-LAN-Einstellungen gespeichert.': 'Wake-on-LAN settings saved.',
+  'Die Verbindung konnte nicht gespeichert werden.':
+      'The connection could not be saved.',
+  'Die Zugangsdaten konnten nicht gespeichert werden. Prüfe den sicheren Speicher.':
+      'The credentials could not be saved. Check secure storage.',
+  'Der sichere Speicher ist derzeit nicht verfügbar.':
+      'Secure storage is currently unavailable.',
+  'Die Verbindung wurde geändert.': 'The connection has changed.',
+  'Prüfung abgebrochen.': 'Check cancelled.',
+  'Aktion abgebrochen.': 'Action cancelled.',
+  'SSH-Verbindung wird geprüft …': 'Checking SSH connection …',
+  'Verbindung wird gespeichert …': 'Saving connection …',
+  'SSH-Verbindung geprüft und Einstellungen sicher gespeichert.':
+      'SSH connection verified and settings saved securely.',
+  'Die Freigabe für das lokale Netzwerk fehlt. Erlaube sie in Android und aktualisiere danach erneut.':
+      'Local network permission is missing. Allow it in Android and refresh again.',
+  'Der Serverstatus konnte nicht geprüft werden.':
+      'Could not check server status.',
+  'Statusprüfung beenden': 'Stop monitoring',
+  'Statusprüfung beendet. Die Serveraktion kann weiterhin ausgeführt werden.':
+      'Monitoring stopped. The server action may still take place.',
+  'Das Netzwerk ist nicht erreichbar. Verbinde dich mit Heimnetz oder VPN.':
+      'The network is unreachable. Connect to your home network or VPN.',
+  'Servervorbereitung abgebrochen.': 'Server preparation cancelled.',
+  'Der sichere Servergy-Ausschalt-Helper wurde vorbereitet. Der erste echte Ausschaltvorgang prüft die Einrichtung.':
+      'The secure Servergy shutdown helper is ready. The first actual shutdown will test the setup.',
+  'Die Freigabe für das lokale Netzwerk fehlt. Erlaube sie in Android und versuche die Entfernung erneut.':
+      'Local network permission is missing. Allow it in Android and retry removal.',
+  'Entfernung der Servergy-Dateien abgebrochen.':
+      'Removal of Servergy files cancelled.',
+  'Die Servergy-Ausschaltdateien wurden vom Server entfernt. SSH und Wake-on-LAN bleiben eingerichtet.':
+      'Servergy shutdown files removed. SSH and Wake-on-LAN remain configured.',
+  'Die SSH-Anmeldung wurde abgelehnt. Die Servergy-Dateien wurden nicht verändert.':
+      'SSH authentication was rejected. Servergy files were not changed.',
+  'Der Server ist über SSH nicht erreichbar. Die Servergy-Dateien wurden nicht verändert.':
+      'The server is unreachable over SSH. Servergy files were not changed.',
+  'Die Freigabe für das lokale Netzwerk fehlt. Erlaube sie in Android und versuche die SSH-Aktion erneut.':
+      'Local network permission is missing. Allow it in Android and retry the SSH action.',
+  'Der Server ist bereits ausgeschaltet.': 'The server is already powered off.',
+  'SSH-Verbindung erfolgreich getestet.': 'SSH connection tested successfully.',
+  'Server wurde heruntergefahren.': 'Server shut down.',
+  'Der Server ist über SSH nicht erreichbar. Prüfe Heimnetz oder VPN.':
+      'The server is unreachable over SSH. Check your home network or VPN.',
+  'Die SSH-Aktion ist fehlgeschlagen. Öffne die Diagnose für Details.':
+      'The SSH action failed. Open diagnostics for details.',
 };

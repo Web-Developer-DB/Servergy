@@ -151,6 +151,8 @@ class AppState {
     this.error,
     this.errorCode,
     this.busy = false,
+    this.locked = false,
+    this.dispatched = false,
     this.diagnostics = const [],
   });
 
@@ -163,6 +165,11 @@ class AppState {
   /// parsing German error text or exposing remote stderr.
   final String? errorCode;
   final bool busy;
+
+  /// Storage commits cannot be interrupted. After dispatch, only monitoring
+  /// can be stopped, not an already submitted power request.
+  final bool locked;
+  final bool dispatched;
   final List<DiagnosticEvent> diagnostics;
 
   AppState copyWith({
@@ -172,6 +179,8 @@ class AppState {
     String? error,
     String? errorCode,
     bool? busy,
+    bool? locked,
+    bool? dispatched,
     List<DiagnosticEvent>? diagnostics,
     bool clearMessage = false,
     bool clearError = false,
@@ -183,6 +192,8 @@ class AppState {
     error: clearError ? null : error ?? this.error,
     errorCode: clearErrorCode ? null : errorCode ?? this.errorCode,
     busy: busy ?? this.busy,
+    locked: locked ?? this.locked,
+    dispatched: dispatched ?? this.dispatched,
     diagnostics: diagnostics ?? this.diagnostics,
   );
 }
@@ -228,6 +239,27 @@ class ServerController extends Notifier<AppState> {
   SshGateway? _ssh;
   ServerProvisioningGateway? _provisioning;
   var _operation = 0;
+  var _stableStatus = ServerStatus.unknown;
+  void Function()? _stopPolling;
+  Future<void> _logQueue = Future.value();
+
+  int _begin(ServerStatus status, {bool locked = false}) {
+    final token = ++_operation;
+    _stableStatus = switch (state.status) {
+      ServerStatus.online || ServerStatus.offline => state.status,
+      _ => ServerStatus.unknown,
+    };
+    state = state.copyWith(
+      busy: true,
+      locked: locked,
+      dispatched: false,
+      status: status,
+      clearError: true,
+      clearMessage: true,
+      clearErrorCode: true,
+    );
+    return token;
+  }
 
   SshGateway get _sshService => _ssh ??= SshService(_store);
   ServerProvisioningGateway get _provisioningService =>
@@ -248,72 +280,42 @@ class ServerController extends Notifier<AppState> {
   /// Starts asynchronous state restoration after Riverpod has an initial state.
   /// `unawaited` is intentional: Notifier.build must return synchronously.
   AppState build() {
+    ref.onDispose(() => _stopPolling?.call());
     unawaited(_load());
-    return const AppState();
+    return const AppState(busy: true, locked: true);
   }
 
-  /// Restores the profile and redacted events, then performs a normal refresh.
   Future<void> _load() async {
+    final token = _operation;
     final watch = Stopwatch()..start();
-    final profile = await _store.loadProfile();
-    final diagnostics = await _store.diagnostics();
-    if (!ref.mounted) return;
-    state = state.copyWith(profile: profile, diagnostics: diagnostics);
-    await _record(DiagnosticAction.load, true, 'ok', watch.elapsed);
-    if (profile != null) await refresh();
-  }
-
-  /// Saves an already-validated profile outside the setup verification flow.
-  ///
-  /// Password-mode profiles must have a stored password; key mode actively
-  /// removes an obsolete password so authentication modes cannot overlap.
-  Future<void> saveProfile(
-    ServerProfile profile, {
-    SecretUpdate passwordUpdate = const SecretUpdate.keep(),
-    String? privateKeyPem,
-  }) async {
-    final watch = Stopwatch()..start();
+    ServerProfile? profile;
     try {
-      if (profile.authenticationMode == AuthenticationMode.passwordOnly &&
-          passwordUpdate.kind != SecretUpdateKind.replace &&
-          !await _store.hasPassword()) {
-        throw const ServergyError(
-          'Lege ein SSH-Passwort fest, damit die App die Verbindung später herstellen kann.',
-          code: 'password_required',
+      profile = await _store.loadProfile();
+    } catch (_) {
+      if (_active(token)) {
+        _fail(
+          const ServergyError(
+            'Die gespeicherte Verbindung konnte nicht geladen werden.',
+            code: 'profile_restore_failed',
+          ),
+          DiagnosticAction.load,
+          watch.elapsed,
         );
       }
-      await _store.saveProfile(profile);
-      await _store.updatePassword(
-        profile.authenticationMode == AuthenticationMode.keyPreferred
-            ? const SecretUpdate.delete()
-            : passwordUpdate,
-      );
-      if (privateKeyPem != null) await _store.savePrivateKey(privateKeyPem);
-      if (!ref.mounted) return;
-      state = state.copyWith(
-        profile: profile,
-        message: 'Einstellungen gespeichert. Teste jetzt die SSH-Verbindung.',
-        clearError: true,
-      );
-      await _record(DiagnosticAction.configuration, true, 'ok', watch.elapsed);
-      await refresh();
-    } on ServergyError catch (error) {
-      _fail(error, DiagnosticAction.configuration, watch.elapsed);
+      return;
     }
+    if (!_active(token)) return;
+    state = AppState(profile: profile);
+    await _record(DiagnosticAction.load, true, 'ok', watch.elapsed);
+    if (_active(token) && profile != null) await refresh();
   }
 
-  /// Deletes the single configured server without touching the redacted local
-  /// diagnostics. The caller has to ask for confirmation before invoking it.
   /// Deletes local public and secret connection data after UI confirmation.
   /// Diagnostics survive by design because their schema is redacted.
   Future<bool> deleteConnection() async {
     if (state.profile == null || state.busy) return false;
     final watch = Stopwatch()..start();
-    state = state.copyWith(
-      busy: true,
-      status: ServerStatus.unknown,
-      clearError: true,
-    );
+    _begin(ServerStatus.unknown, locked: true);
     try {
       await _store.deleteConnection();
       if (!ref.mounted) return false;
@@ -355,13 +357,7 @@ class ServerController extends Notifier<AppState> {
     final profile = state.profile;
     if (profile == null || state.busy) return null;
     final watch = Stopwatch()..start();
-    final token = ++_operation;
-    state = state.copyWith(
-      busy: true,
-      status: ServerStatus.checking,
-      clearError: true,
-      clearErrorCode: true,
-    );
+    final token = _begin(ServerStatus.checking);
     try {
       if (!await _localAccess.ensureAllowed()) {
         throw const ServergyError(
@@ -369,10 +365,11 @@ class ServerController extends Notifier<AppState> {
           code: 'local_network_permission_denied',
         );
       }
-      final auth = await _readCredentials(profile, credentials);
+      if (!_active(token)) return null;
+      final auth = await _readCredentials(profile, credentials, token);
       if (auth == null || !_active(token)) {
         if (_active(token))
-          _complete(token, ServerStatus.online, 'WOL-Erkennung abgebrochen.');
+          _complete(token, _stableStatus, 'WOL-Erkennung abgebrochen.');
         return null;
       }
       final scope = await _networkScope.currentScope();
@@ -381,6 +378,7 @@ class ServerController extends Notifier<AppState> {
         profile,
         auth,
         broadcast: scope.broadcast,
+        isCancelled: () => !_active(token),
         onUnknownHostKey: trust,
       );
       if (!_active(token)) return null;
@@ -439,7 +437,6 @@ class ServerController extends Notifier<AppState> {
     }
   }
 
-  /// Updates only the optional WOL part of an already verified profile.
   /// Replaces or removes only WOL configuration while retaining SSH secrets and
   /// host-key trust for the same endpoint.
   Future<bool> saveWakeOnLanSettings(WakeOnLanSettings? settings) async {
@@ -455,10 +452,16 @@ class ServerController extends Notifier<AppState> {
       wakeOnLan: settings,
     );
     try {
-      await _store.saveProfile(updated);
+      _begin(switch (state.status) {
+        ServerStatus.online || ServerStatus.offline => state.status,
+        _ => ServerStatus.unknown,
+      }, locked: true);
+      await _store.saveWakeSettings(updated);
       if (!ref.mounted) return false;
       state = state.copyWith(
         profile: updated,
+        busy: false,
+        locked: false,
         message: settings == null
             ? 'Wake-on-LAN wurde nicht eingerichtet.'
             : 'Wake-on-LAN-Einstellungen gespeichert.',
@@ -471,9 +474,17 @@ class ServerController extends Notifier<AppState> {
         watch.elapsed,
       );
       return true;
-    } on ServergyError catch (error) {
-      if (ref.mounted)
-        _fail(error, DiagnosticAction.configuration, watch.elapsed);
+    } catch (_) {
+      if (ref.mounted) {
+        _fail(
+          const ServergyError(
+            'Die Verbindung konnte nicht gespeichert werden.',
+            code: 'profile_save_failed',
+          ),
+          DiagnosticAction.configuration,
+          watch.elapsed,
+        );
+      }
       return false;
     }
   }
@@ -483,8 +494,6 @@ class ServerController extends Notifier<AppState> {
   /// This prevents a mistyped first password from becoming the saved state. The
   /// host-key callback remains user-controlled, so a discovered IP can never
   /// silently become a trusted server.
-  /// The setup commit boundary: first test the draft connection, then persist
-  /// its profile and secret updates only after SSH identity is accepted.
   Future<bool> verifyAndSave(
     ServerProfile profile, {
     required SecretUpdate passwordUpdate,
@@ -494,32 +503,45 @@ class ServerController extends Notifier<AppState> {
   }) async {
     if (state.busy) return false;
     final watch = Stopwatch()..start();
-    final token = ++_operation;
-    state = state.copyWith(
-      busy: true,
-      status: ServerStatus.checking,
-      clearError: true,
-      clearErrorCode: true,
-    );
+    final token = _begin(ServerStatus.checking);
     try {
       final auth = await _draftCredentials(
         profile,
         passwordUpdate: passwordUpdate,
         privateKeyPem: privateKeyPem,
         prompt: credentials,
+        token: token,
       );
       if (auth == null || !_active(token)) {
         if (_active(token))
           _complete(token, ServerStatus.unknown, 'Prüfung abgebrochen.');
         return false;
       }
-      await _sshService.test(profile, auth, onUnknownHostKey: trust);
-      if (!_active(token)) return false;
-      await _persistProfile(
+      final verifiedKey = await _sshService.test(
         profile,
-        passwordUpdate: passwordUpdate,
-        privateKeyPem: privateKeyPem,
+        auth,
+        onUnknownHostKey: trust,
+        isCancelled: () => !_active(token),
+        draft: true,
       );
+      if (!_active(token)) return false;
+      // The exact credential used for this login is the only one committed.
+      // Keep the passphrase in memory and lock cancellation during publication.
+      state = state.copyWith(locked: true);
+      try {
+        await _store.commitConnection(
+          profile,
+          auth.password ?? auth.privateKeyPem!,
+          verifiedKey,
+        );
+      } on ServergyError {
+        rethrow;
+      } catch (_) {
+        throw const ServergyError(
+          'Die Verbindung konnte nicht gespeichert werden.',
+          code: 'profile_save_failed',
+        );
+      }
       if (!_active(token)) return false;
       // Make the freshly verified draft immediately visible on the dashboard.
       state = state.copyWith(profile: profile);
@@ -566,69 +588,117 @@ class ServerController extends Notifier<AppState> {
     }
   }
 
-  /// Persists public settings before the secret update. Callers invoke this
-  /// only after a successful SSH test; it never obtains or displays secrets.
-  Future<void> _persistProfile(
-    ServerProfile profile, {
-    required SecretUpdate passwordUpdate,
-    required String? privateKeyPem,
-  }) async {
-    await _store.saveProfile(profile);
-    await _store.updatePassword(
-      profile.authenticationMode == AuthenticationMode.keyPreferred
-          ? const SecretUpdate.delete()
-          : passwordUpdate,
-    );
-    if (privateKeyPem != null) await _store.savePrivateKey(privateKeyPem);
-  }
-
-  /// Refreshes only TCP reachability. It deliberately performs no SSH login,
-  /// user prompt, background retry, or host-key interaction.
+  /// Passive requests never cancel a busy action. Starting any newer operation
+  /// (including another refresh) invalidates all outstanding probe results.
   Future<void> refresh() async {
     final profile = state.profile;
     if (profile == null || state.busy) return;
+    final token = ++_operation;
     final watch = Stopwatch()..start();
-    if (!await _localAccess.ensureAllowed()) {
+    state = state.copyWith(
+      status: ServerStatus.checking,
+      clearError: true,
+      clearErrorCode: true,
+      clearMessage: true,
+    );
+    try {
+      final allowed = await _localAccess.ensureAllowed();
+      if (!_active(token)) return;
+      if (!allowed) {
+        throw const ServergyError(
+          'Die Freigabe für das lokale Netzwerk fehlt. Erlaube sie in Android und aktualisiere danach erneut.',
+          code: 'local_network_permission_denied',
+        );
+      }
+      final online = await _network.isReachable(profile);
+      if (!_active(token)) return;
       state = state.copyWith(
-        status: ServerStatus.unknown,
-        error:
-            'Die Freigabe für das lokale Netzwerk fehlt. Erlaube sie in Android und aktualisiere danach erneut.',
-        clearMessage: true,
+        status: online ? ServerStatus.online : ServerStatus.offline,
       );
       await _record(
         DiagnosticAction.refresh,
-        false,
-        'local_network_permission_denied',
+        true,
+        online ? 'online' : 'offline',
         watch.elapsed,
       );
-      return;
+    } catch (error) {
+      if (!_active(token)) return;
+      _stableStatus = ServerStatus.unknown;
+      _fail(
+        error is ServergyError
+            ? error
+            : const ServergyError(
+                'Der Serverstatus konnte nicht geprüft werden.',
+                code: 'refresh_failed',
+              ),
+        DiagnosticAction.refresh,
+        watch.elapsed,
+      );
     }
-    state = state.copyWith(status: ServerStatus.checking, clearError: true);
-    final online = await _network.isReachable(profile);
-    if (!ref.mounted) return;
-    state = state.copyWith(
-      status: online ? ServerStatus.online : ServerStatus.offline,
-    );
-    await _record(
-      DiagnosticAction.refresh,
-      true,
-      online ? 'online' : 'offline',
-      watch.elapsed,
-    );
   }
 
-  /// Cancels controller-owned polling and prevents all stale completions.
-  /// It cannot cancel an in-flight OS socket immediately, so token checks are
-  /// required at every async boundary as well.
   void cancelOperation() {
-    if (!state.busy) return;
+    if (!state.busy || state.locked) return;
     _operation++;
+    _stopPolling?.call();
     state = state.copyWith(
       busy: false,
       status: ServerStatus.unknown,
-      message: 'Aktion abgebrochen. Aktualisiere den Status bei Bedarf.',
+      message: state.dispatched
+          ? 'Statusprüfung beendet. Die Serveraktion kann weiterhin ausgeführt werden.'
+          : 'Aktion abgebrochen. Aktualisiere den Status bei Bedarf.',
+      dispatched: false,
       clearError: true,
+      clearErrorCode: true,
     );
+  }
+
+  /// A single deadline covers both the pauses and the asynchronous TCP probes.
+  /// Stopping the timer chain also ignores a probe already in flight.
+  Future<bool> _poll(ServerProfile profile, int token, {required bool online}) {
+    final result = Completer<bool>();
+    final limit = online ? PowerTiming.wake : PowerTiming.shutdown;
+    final elapsed = Stopwatch()..start();
+    Timer? pause;
+    late final Timer deadline;
+    void finish([bool reached = false]) {
+      if (result.isCompleted) return;
+      pause?.cancel();
+      deadline.cancel();
+      _stopPolling = null;
+      result.complete(reached);
+    }
+
+    void schedule() {
+      pause = Timer(PowerTiming.interval, () async {
+        if (!_active(token)) return finish();
+        try {
+          final left = limit - elapsed.elapsed;
+          if (left <= Duration.zero) return finish();
+          final reachable = await _network.isReachable(
+            profile,
+            timeout: left < PowerTiming.probe ? left : PowerTiming.probe,
+          );
+          if (elapsed.elapsed >= limit) return finish();
+          if (result.isCompleted || !_active(token)) return;
+          if (reachable == online) {
+            finish(true);
+          } else {
+            schedule();
+          }
+        } catch (error, stack) {
+          if (result.isCompleted) return;
+          deadline.cancel();
+          _stopPolling = null;
+          result.completeError(error, stack);
+        }
+      });
+    }
+
+    deadline = Timer(limit, finish);
+    _stopPolling = finish;
+    schedule();
+    return result.future;
   }
 
   /// Sends WOL only when SSH is offline, then visibly polls up to 90 seconds.
@@ -637,14 +707,8 @@ class ServerController extends Notifier<AppState> {
   Future<void> wake() async {
     final profile = state.profile;
     if (profile == null || state.busy) return;
-    final token = ++_operation;
     final watch = Stopwatch()..start();
-    state = state.copyWith(
-      busy: true,
-      status: ServerStatus.waking,
-      clearError: true,
-      clearErrorCode: true,
-    );
+    final token = _begin(ServerStatus.waking);
     try {
       if (!await _localAccess.ensureAllowed()) {
         throw const ServergyError(
@@ -652,7 +716,10 @@ class ServerController extends Notifier<AppState> {
           code: 'local_network_permission_denied',
         );
       }
-      if (await _network.isReachable(profile)) {
+      if (!_active(token)) return;
+      final online = await _network.isReachable(profile);
+      if (!_active(token)) return;
+      if (online) {
         _complete(token, ServerStatus.online, 'Der Server läuft bereits.');
         await _record(
           DiagnosticAction.wake,
@@ -662,19 +729,23 @@ class ServerController extends Notifier<AppState> {
         );
         return;
       }
-      await _network.wake(profile);
+      await _network.wake(
+        profile,
+        isCancelled: () => !_active(token),
+        onSent: () {
+          if (_active(token)) state = state.copyWith(dispatched: true);
+        },
+      );
       if (!_active(token)) return;
       state = state.copyWith(
         message: 'Startsignal gesendet – warte auf den Server …',
       );
-      for (var attempt = 0; attempt < 45; attempt++) {
-        await Future<void>.delayed(const Duration(seconds: 2));
-        if (!_active(token)) return;
-        if (await _network.isReachable(profile)) {
-          _complete(token, ServerStatus.online, 'Server ist erreichbar.');
-          await _record(DiagnosticAction.wake, true, 'online', watch.elapsed);
-          return;
-        }
+      final started = await _poll(profile, token, online: true);
+      if (!_active(token)) return;
+      if (started) {
+        _complete(token, ServerStatus.online, 'Server ist erreichbar.');
+        await _record(DiagnosticAction.wake, true, 'online', watch.elapsed);
+        return;
       }
       throw const ServergyError(
         'Startsignal gesendet, aber der Server ist nach 90 Sekunden nicht erreichbar. Prüfe Broadcast-Adresse und WOL.',
@@ -682,7 +753,7 @@ class ServerController extends Notifier<AppState> {
       );
     } on ServergyError catch (error) {
       if (_active(token)) _fail(error, DiagnosticAction.wake, watch.elapsed);
-    } on SocketException {
+    } catch (_) {
       if (_active(token)) {
         _fail(
           const ServergyError(
@@ -697,8 +768,12 @@ class ServerController extends Notifier<AppState> {
   }
 
   /// Runs the fixed harmless SSH test via the shared SSH action workflow.
-  Future<void> testSsh(CredentialPrompter credentials, HostKeyPrompter trust) =>
-      _sshAction(false, credentials, trust);
+  Future<void> testSsh(
+    CredentialPrompter credentials,
+    HostKeyPrompter trust,
+  ) async {
+    await _sshAction(false, credentials, trust);
+  }
 
   /// Performs the one deliberate server-side setup flow. A sudo password is
   /// requested only after SSH and host-key verification have succeeded and is
@@ -710,14 +785,8 @@ class ServerController extends Notifier<AppState> {
   ) async {
     final profile = state.profile;
     if (profile == null || state.busy) return;
-    final token = ++_operation;
     final watch = Stopwatch()..start();
-    state = state.copyWith(
-      busy: true,
-      status: ServerStatus.checking,
-      clearError: true,
-      clearErrorCode: true,
-    );
+    final token = _begin(ServerStatus.checking);
     try {
       if (!await _localAccess.ensureAllowed()) {
         throw const ServergyError(
@@ -725,7 +794,8 @@ class ServerController extends Notifier<AppState> {
           code: 'local_network_permission_denied',
         );
       }
-      final auth = await _readCredentials(profile, credentials);
+      if (!_active(token)) return;
+      final auth = await _readCredentials(profile, credentials, token);
       if (auth == null || !_active(token)) {
         if (_active(token)) {
           _complete(
@@ -739,7 +809,12 @@ class ServerController extends Notifier<AppState> {
       // Establish the SSH session and make the host-key decision before the
       // user enters a privileged password. Provisioning reconnects afterwards
       // because its gateway owns the short-lived sudo session.
-      await _sshService.test(profile, auth, onUnknownHostKey: trust);
+      await _sshService.test(
+        profile,
+        auth,
+        onUnknownHostKey: trust,
+        isCancelled: () => !_active(token),
+      );
       if (!_active(token)) return;
       final temporaryPassword = await sudoPassword();
       if (temporaryPassword == null ||
@@ -822,14 +897,8 @@ class ServerController extends Notifier<AppState> {
   ) async {
     final profile = state.profile;
     if (profile == null || state.busy) return;
-    final token = ++_operation;
     final watch = Stopwatch()..start();
-    state = state.copyWith(
-      busy: true,
-      status: ServerStatus.checking,
-      clearError: true,
-      clearErrorCode: true,
-    );
+    final token = _begin(ServerStatus.checking);
     try {
       if (!await _localAccess.ensureAllowed()) {
         throw const ServergyError(
@@ -837,7 +906,8 @@ class ServerController extends Notifier<AppState> {
           code: 'local_network_permission_denied',
         );
       }
-      final auth = await _readCredentials(profile, credentials);
+      if (!_active(token)) return;
+      final auth = await _readCredentials(profile, credentials, token);
       if (auth == null || !_active(token)) {
         if (_active(token)) {
           _complete(
@@ -850,7 +920,12 @@ class ServerController extends Notifier<AppState> {
       }
       // As with installation, trust the current SSH identity before asking for
       // a privileged password or changing anything on the remote machine.
-      await _sshService.test(profile, auth, onUnknownHostKey: trust);
+      await _sshService.test(
+        profile,
+        auth,
+        onUnknownHostKey: trust,
+        isCancelled: () => !_active(token),
+      );
       if (!_active(token)) return;
       final temporaryPassword = await sudoPassword();
       if (temporaryPassword == null ||
@@ -925,7 +1000,7 @@ class ServerController extends Notifier<AppState> {
 
   /// Initiates the fixed server-side shutdown helper and polls up to 60 seconds
   /// for SSH to become unreachable.
-  Future<void> shutdown(
+  Future<String?> shutdown(
     CredentialPrompter credentials,
     HostKeyPrompter trust,
   ) => _sshAction(true, credentials, trust);
@@ -935,23 +1010,19 @@ class ServerController extends Notifier<AppState> {
   /// Authentication is fetched only after the local-network permission and
   /// offline short-circuit. The remote service remains responsible for
   /// host-key verification and never accepts a UI-provided shell command.
-  Future<void> _sshAction(
+  Future<String?> _sshAction(
     bool shutdown,
     CredentialPrompter prompt,
     HostKeyPrompter trust,
   ) async {
     final profile = state.profile;
-    if (profile == null || state.busy) return;
-    final token = ++_operation;
+    if (profile == null || state.busy) return null;
     final action = shutdown
         ? DiagnosticAction.shutdown
         : DiagnosticAction.sshTest;
     final watch = Stopwatch()..start();
-    state = state.copyWith(
-      busy: true,
-      status: shutdown ? ServerStatus.shuttingDown : ServerStatus.checking,
-      clearError: true,
-      clearErrorCode: true,
+    final token = _begin(
+      shutdown ? ServerStatus.shuttingDown : ServerStatus.checking,
     );
     try {
       if (!await _localAccess.ensureAllowed()) {
@@ -960,27 +1031,43 @@ class ServerController extends Notifier<AppState> {
           code: 'local_network_permission_denied',
         );
       }
-      if (shutdown && !await _network.isReachable(profile)) {
+      if (!_active(token)) return null;
+      final unreachable = shutdown && !await _network.isReachable(profile);
+      if (!_active(token)) return null;
+      if (unreachable) {
         _complete(
           token,
           ServerStatus.offline,
           'Der Server ist bereits ausgeschaltet.',
         );
         await _record(action, true, 'already_offline', watch.elapsed);
-        return;
+        return null;
       }
-      var auth = await _readCredentials(profile, prompt);
+      final auth = await _readCredentials(profile, prompt, token);
       if (auth == null || !_active(token)) {
         if (_active(token))
           _complete(token, ServerStatus.unknown, 'Aktion abgebrochen.');
-        return;
+        return null;
       }
       if (shutdown) {
-        await _sshService.poweroff(profile, auth, onUnknownHostKey: trust);
+        await _sshService.poweroff(
+          profile,
+          auth,
+          onUnknownHostKey: trust,
+          isCancelled: () => !_active(token),
+          onDispatch: () {
+            if (_active(token)) state = state.copyWith(dispatched: true);
+          },
+        );
       } else {
-        await _sshService.test(profile, auth, onUnknownHostKey: trust);
+        await _sshService.test(
+          profile,
+          auth,
+          onUnknownHostKey: trust,
+          isCancelled: () => !_active(token),
+        );
       }
-      if (!_active(token)) return;
+      if (!_active(token)) return null;
       if (!shutdown) {
         _complete(
           token,
@@ -988,27 +1075,28 @@ class ServerController extends Notifier<AppState> {
           'SSH-Verbindung erfolgreich getestet.',
         );
         await _record(action, true, 'ok', watch.elapsed);
-        return;
+        return null;
       }
-      for (var attempt = 0; attempt < 30; attempt++) {
-        await Future<void>.delayed(const Duration(seconds: 2));
-        if (!_active(token)) return;
-        if (!await _network.isReachable(profile)) {
-          _complete(
-            token,
-            ServerStatus.offline,
-            'Server wurde heruntergefahren.',
-          );
-          await _record(action, true, 'offline', watch.elapsed);
-          return;
-        }
+      final stopped = await _poll(profile, token, online: false);
+      if (!_active(token)) return null;
+      if (stopped) {
+        _complete(
+          token,
+          ServerStatus.offline,
+          'Server wurde heruntergefahren.',
+        );
+        await _record(action, true, 'offline', watch.elapsed);
+        return null;
       }
       throw const ServergyError(
         'Der Server ist weiterhin erreichbar. Prüfe ihn manuell und die sudoers-Regel.',
         code: 'shutdown_timeout',
       );
     } on ServergyError catch (error) {
-      if (_active(token)) _fail(error, action, watch.elapsed);
+      if (_active(token)) {
+        _fail(error, action, watch.elapsed);
+        return error.code;
+      }
     } on SSHAuthFailError {
       if (_active(token)) {
         _fail(
@@ -1043,6 +1131,7 @@ class ServerController extends Notifier<AppState> {
         );
       }
     }
+    return null;
   }
 
   /// Obtains persisted credentials for an existing profile. Encrypted key
@@ -1050,8 +1139,12 @@ class ServerController extends Notifier<AppState> {
   Future<SshCredentials?> _readCredentials(
     ServerProfile profile,
     CredentialPrompter prompt,
+    int token,
   ) async {
-    final key = await _store.privateKey();
+    final key = profile.authenticationMode == AuthenticationMode.keyPreferred
+        ? await _store.privateKey()
+        : null;
+    if (!_active(token)) return null;
     if (profile.authenticationMode == AuthenticationMode.keyPreferred &&
         key != null) {
       String? passphrase;
@@ -1085,11 +1178,17 @@ class ServerController extends Notifier<AppState> {
     required SecretUpdate passwordUpdate,
     required String? privateKeyPem,
     required CredentialPrompter prompt,
+    required int token,
   }) async {
     if (profile.authenticationMode == AuthenticationMode.passwordOnly) {
-      final password = passwordUpdate.kind == SecretUpdateKind.replace
-          ? passwordUpdate.value
-          : await _store.password();
+      final password = switch (passwordUpdate.kind) {
+        SecretUpdateKind.replace => passwordUpdate.value,
+        SecretUpdateKind.keep
+            when state.profile?.authenticationMode ==
+                AuthenticationMode.passwordOnly =>
+          await _store.password(),
+        _ => null,
+      };
       if (password == null || password.isEmpty) {
         throw const ServergyError(
           'Gib ein SSH-Passwort ein, damit die Verbindung geprüft werden kann.',
@@ -1098,7 +1197,12 @@ class ServerController extends Notifier<AppState> {
       }
       return SshCredentials(password: password);
     }
-    final key = privateKeyPem ?? await _store.privateKey();
+    final key =
+        privateKeyPem ??
+        (state.profile?.authenticationMode == AuthenticationMode.keyPreferred
+            ? await _store.privateKey()
+            : null);
+    if (!_active(token)) return null;
     if (key == null || key.isEmpty) {
       throw const ServergyError(
         'Wähle einen privaten SSH-Schlüssel aus.',
@@ -1123,6 +1227,8 @@ class ServerController extends Notifier<AppState> {
     if (!_active(token)) return;
     state = state.copyWith(
       busy: false,
+      locked: false,
+      dispatched: false,
       status: status,
       message: message,
       clearError: true,
@@ -1138,6 +1244,14 @@ class ServerController extends Notifier<AppState> {
   void _fail(ServergyError error, DiagnosticAction action, Duration elapsed) {
     state = state.copyWith(
       busy: false,
+      locked: false,
+      dispatched: false,
+      status:
+          state.dispatched ||
+              action == DiagnosticAction.wake ||
+              action == DiagnosticAction.shutdown
+          ? ServerStatus.unknown
+          : _stableStatus,
       error: error.message,
       errorCode: error.code,
       clearMessage: true,
@@ -1160,11 +1274,21 @@ class ServerController extends Notifier<AppState> {
       code: code,
       duration: duration,
     );
-    await _store.addDiagnostic(event);
-    // The storage read is asynchronous as well. Check mount status only after
-    // it completes so a late diagnostics write can never update a disposed
-    // controller (for example when a setup route is closed after an error).
-    final diagnostics = await _store.diagnostics();
-    if (ref.mounted) state = state.copyWith(diagnostics: diagnostics);
+    // Queue the complete read-modify-write cycle. A logging failure must never
+    // change the outcome of an action or escape an unawaited failure handler.
+    _logQueue = _logQueue.then((_) async {
+      try {
+        await _store.addDiagnostic(event);
+      } catch (_) {
+        // A read-only store may still have useful history from earlier runs.
+      }
+      try {
+        final diagnostics = await _store.diagnostics();
+        if (ref.mounted) state = state.copyWith(diagnostics: diagnostics);
+      } catch (_) {
+        // Keep the last readable snapshot. Do not recursively log this error.
+      }
+    });
+    await _logQueue;
   }
 }

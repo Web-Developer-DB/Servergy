@@ -164,26 +164,55 @@ String validateProvisioningUsername(String value) {
 /// tested with a memory implementation rather than device plugins.
 abstract class ProfileStore {
   Future<ServerProfile?> loadProfile();
-  Future<void> saveProfile(ServerProfile profile);
 
-  /// Removes the one local connection profile and all secrets that belong to
-  /// it. Diagnostics are deliberately retained because they are redacted and
-  /// can still help explain a previous setup problem.
+  /// Only a tested login may replace the active connection.
+  Future<void> commitConnection(
+    ServerProfile profile,
+    String credential,
+    HostKeyTrust trust,
+  );
+  Future<void> saveWakeSettings(ServerProfile profile);
   Future<void> deleteConnection();
-  Future<void> updatePassword(SecretUpdate update);
-  Future<bool> hasPassword();
   Future<String?> password();
-  Future<void> savePrivateKey(String? pem);
   Future<String?> privateKey();
   Future<HostKeyTrust?> hostKeyFor(ServerProfile profile);
   Future<void> trustHostKey(ServerProfile profile, HostKeyTrust trust);
-  Future<void> clearHostKey();
   Future<List<DiagnosticEvent>> diagnostics();
   Future<void> addDiagnostic(DiagnosticEvent event);
 }
 
-/// Persists only non-secret profile data in preferences. Credentials and host
-/// trust records never leave the system-provided secure storage.
+const _activeKey = 'servergy.connection.v4';
+const _legacyProfiles = [_profileKey, _profileV2Key, _legacyProfileKey];
+const _legacySecrets = [
+  _passwordKey,
+  _privateKeyKey,
+  _hostKeyKey,
+  _oldHostKeyKey,
+];
+const _slots = ['a', 'b'];
+String _scoped(String key, String? slot) => slot == null ? key : '$key.$slot';
+
+/// A single preference publishes the public profile and selects a complete
+/// secure slot. No password, PEM, passphrase or fingerprint goes into it.
+class _Connection {
+  const _Connection(this.profile, this.slot);
+  final ServerProfile profile;
+  final String slot;
+
+  String encode() => jsonEncode({'slot': slot, 'profile': profile.toJson()});
+
+  factory _Connection.decode(String raw) {
+    final data = jsonDecode(raw) as Map<String, dynamic>;
+    final slot = data['slot'] as String;
+    final profile = ServerProfile.fromJson(jsonEncode(data['profile']));
+    if (!_slots.contains(slot) || profile == null)
+      throw const FormatException();
+    return _Connection(profile, slot);
+  }
+}
+
+/// Reads legacy profiles in place. The first successful verification promotes
+/// them to version 4, so a failed migration never rewrites working credentials.
 class SettingsStore implements ProfileStore {
   SettingsStore({
     SharedPreferencesAsync? preferences,
@@ -194,75 +223,179 @@ class SettingsStore implements ProfileStore {
   final SharedPreferencesAsync _preferences;
   final FlutterSecureStorage _secrets;
 
-  @override
-  /// Reads the current profile and performs safe one-way migration from V1/V2.
-  ///
-  /// The obsolete host-key representation is removed even when the profile is
-  /// absent: it was not comparable to current fingerprints and must not grant
-  /// trust after an upgrade.
-  Future<ServerProfile?> loadProfile() async {
-    final current = await _preferences.getString(_profileKey);
-    if (current != null) return ServerProfile.fromJson(current);
-    final v2 = await _preferences.getString(_profileV2Key);
-    final legacy = v2 ?? await _preferences.getString(_legacyProfileKey);
-    final profile = legacy == null ? null : ServerProfile.fromJson(legacy);
-    if (profile != null) await saveProfile(profile);
-    // V2 stored a non-comparable, double-encoded fingerprint. Force a safe
-    // one-time verification rather than accepting it after the format change.
-    await _secrets.delete(key: _oldHostKeyKey);
-    return profile;
+  // Serialize startup recovery and mutations, including cleanup after a commit.
+  Future<void> _pending = Future.value();
+  Future<T> _exclusive<T>(Future<T> Function() work) {
+    final result = _pending.then((_) => work());
+    _pending = result.then<void>((_) {}, onError: (Object _) {});
+    return result;
+  }
+
+  Future<_Connection?> _active() async {
+    final raw = await _preferences.getString(_activeKey);
+    return raw == null ? null : _Connection.decode(raw);
   }
 
   @override
-  Future<void> saveProfile(ServerProfile profile) =>
-      _preferences.setString(_profileKey, jsonEncode(profile.toJson()));
+  Future<ServerProfile?> loadProfile() => _exclusive(() async {
+    final active = await _active();
+    if (active != null) {
+      await _cleanup(active.slot);
+      return active.profile;
+    }
+    for (final key in _legacyProfiles) {
+      final raw = await _preferences.getString(key);
+      if (raw != null) {
+        await _cleanup(null);
+        return ServerProfile.fromJson(raw);
+      }
+    }
+    await _cleanup(null);
+    return null;
+  });
 
-  @override
-  Future<void> deleteConnection() async {
-    // Remove every known public profile version. This also prevents a deleted
-    // V3 profile from being recreated from a leftover migration source.
-    await Future.wait<void>([
-      _preferences.remove(_profileKey),
-      _preferences.remove(_profileV2Key),
-      _preferences.remove(_legacyProfileKey),
-      // Password, private key, and host-key trust are all scoped to this one
-      // Servergy v1 connection and must never survive its deletion.
-      _secrets.delete(key: _passwordKey),
-      _secrets.delete(key: _privateKeyKey),
-      _secrets.delete(key: _hostKeyKey),
-      _secrets.delete(key: _oldHostKeyKey),
-    ]);
+  Iterable<String> _slotKeys(String slot) sync* {
+    for (final key in [_passwordKey, _privateKeyKey, _hostKeyKey]) {
+      yield _scoped(key, slot);
+    }
+  }
+
+  /// Cleanup is retryable on startup. A locked keyring or a failed deletion
+  /// must not turn a successfully activated connection into a failed save.
+  Future<void> _cleanup(String? active) async {
+    try {
+      for (final slot in _slots.where((s) => s != active)) {
+        for (final key in _slotKeys(slot)) {
+          await _secrets.delete(key: key);
+        }
+      }
+      if (active != null) {
+        for (final key in _legacyProfiles) {
+          await _preferences.remove(key);
+        }
+        for (final key in _legacySecrets) {
+          await _secrets.delete(key: key);
+        }
+      } else {
+        await _secrets.delete(key: _oldHostKeyKey);
+      }
+    } catch (_) {
+      // Only inactive data is pending removal. Explicit deletion still fails loudly.
+    }
+  }
+
+  Future<void> _writeChecked(String key, String value) async {
+    await _secrets.write(key: key, value: value);
+    if (await _secrets.read(key: key) != value)
+      throw StateError('Incomplete write');
   }
 
   @override
-  Future<void> updatePassword(SecretUpdate update) => switch (update.kind) {
-    SecretUpdateKind.keep => Future<void>.value(),
-    SecretUpdateKind.delete => _secrets.delete(key: _passwordKey),
-    SecretUpdateKind.replace =>
-      update.value == null || update.value!.isEmpty
-          ? Future<void>.error(
-              const ServergyError('Das SSH-Passwort darf nicht leer sein.'),
-            )
-          : _secrets.write(key: _passwordKey, value: update.value!),
-  };
+  Future<void> commitConnection(
+    ServerProfile profile,
+    String credential,
+    HostKeyTrust trust,
+  ) => _exclusive(() async {
+    if (credential.isEmpty ||
+        trust.scope != _hostKeyScope(profile) ||
+        !trust.fingerprint.startsWith('SHA256:')) {
+      throw const ServergyError(
+        'Die Verbindung konnte nicht gespeichert werden.',
+        code: 'profile_save_failed',
+      );
+    }
+    final previous = await _active();
+    final slot = previous?.slot == 'a' ? 'b' : 'a';
+    final passwordMode =
+        profile.authenticationMode == AuthenticationMode.passwordOnly;
+    final encoded = _Connection(profile, slot).encode();
+    try {
+      await _secrets.delete(
+        key: _scoped(passwordMode ? _privateKeyKey : _passwordKey, slot),
+      );
+      await _writeChecked(
+        _scoped(passwordMode ? _passwordKey : _privateKeyKey, slot),
+        credential,
+      );
+      await _writeChecked(
+        _scoped(_hostKeyKey, slot),
+        jsonEncode(trust.toJson()),
+      );
+    } catch (_) {
+      await _cleanup(previous?.slot);
+      throw const ServergyError(
+        'Die Zugangsdaten konnten nicht gespeichert werden. Prüfe den sicheren Speicher.',
+        code: 'credential_save_failed',
+      );
+    }
+    try {
+      await _preferences.setString(_activeKey, encoded);
+      if (await _preferences.getString(_activeKey) != encoded) {
+        throw StateError('Incomplete profile write');
+      }
+    } catch (_) {
+      // Some platforms may report a failure after writing. Never erase a slot
+      // unless we can determine which record actually became active.
+      final current = await _preferences.getString(_activeKey);
+      if (current != encoded) {
+        // If another writer changed the record, preserve its selected slot.
+        if (current == previous?.encode()) await _cleanup(previous?.slot);
+        throw const ServergyError(
+          'Die Verbindung konnte nicht gespeichert werden.',
+          code: 'profile_commit_failed',
+        );
+      }
+    }
+    await _cleanup(slot);
+  });
 
   @override
-  Future<bool> hasPassword() async => (await password())?.isNotEmpty ?? false;
+  Future<void> saveWakeSettings(ServerProfile profile) => _exclusive(() async {
+    final active = await _active();
+    if (active == null) {
+      await _preferences.setString(_profileKey, jsonEncode(profile.toJson()));
+    } else {
+      await _preferences.setString(
+        _activeKey,
+        _Connection(profile, active.slot).encode(),
+      );
+    }
+  });
 
   @override
-  Future<String?> password() => _secrets.read(key: _passwordKey);
+  Future<void> deleteConnection() => _exclusive(() async {
+    // Remove migration sources before the active record to avoid resurrection.
+    for (final key in _legacyProfiles.reversed) {
+      await _preferences.remove(key);
+    }
+    for (final key in [
+      ..._legacySecrets,
+      for (final slot in _slots) ..._slotKeys(slot),
+    ]) {
+      await _secrets.delete(key: key);
+    }
+    await _preferences.remove(_activeKey);
+  });
+
+  Future<String?> _read(String key) async {
+    try {
+      return await _secrets.read(key: _scoped(key, (await _active())?.slot));
+    } catch (_) {
+      throw const ServergyError(
+        'Der sichere Speicher ist derzeit nicht verfügbar.',
+        code: 'secure_storage_unavailable',
+      );
+    }
+  }
 
   @override
-  Future<void> savePrivateKey(String? pem) => pem == null || pem.isEmpty
-      ? _secrets.delete(key: _privateKeyKey)
-      : _secrets.write(key: _privateKeyKey, value: pem);
-
+  Future<String?> password() => _read(_passwordKey);
   @override
-  Future<String?> privateKey() => _secrets.read(key: _privateKeyKey);
+  Future<String?> privateKey() => _read(_privateKeyKey);
 
   @override
   Future<HostKeyTrust?> hostKeyFor(ServerProfile profile) async {
-    final raw = await _secrets.read(key: _hostKeyKey);
+    final raw = await _read(_hostKeyKey);
     if (raw == null) return null;
     final trust = HostKeyTrust.fromJson(raw);
     return trust?.scope == _hostKeyScope(profile) ? trust : null;
@@ -270,10 +403,20 @@ class SettingsStore implements ProfileStore {
 
   @override
   Future<void> trustHostKey(ServerProfile profile, HostKeyTrust trust) =>
-      _secrets.write(key: _hostKeyKey, value: jsonEncode(trust.toJson()));
-
-  @override
-  Future<void> clearHostKey() => _secrets.delete(key: _hostKeyKey);
+      _exclusive(() async {
+        final active = await _active();
+        if (trust.scope != _hostKeyScope(profile) ||
+            (active != null && _hostKeyScope(active.profile) != trust.scope)) {
+          throw const ServergyError(
+            'Die Verbindung wurde geändert.',
+            code: 'profile_changed',
+          );
+        }
+        await _writeChecked(
+          _scoped(_hostKeyKey, active?.slot),
+          jsonEncode(trust.toJson()),
+        );
+      });
 
   String _hostKeyScope(ServerProfile profile) =>
       '${profile.host.toLowerCase()}:${profile.sshPort}';
@@ -296,7 +439,7 @@ class SettingsStore implements ProfileStore {
 
   @override
   /// Appends one redacted event and retains only the newest 50 entries.
-  Future<void> addDiagnostic(DiagnosticEvent event) async {
+  Future<void> addDiagnostic(DiagnosticEvent event) => _exclusive(() async {
     final events = await diagnostics();
     // Events intentionally contain no endpoint, user name, MAC, or secret.
     final retained = <DiagnosticEvent>[...events, event];
@@ -305,7 +448,18 @@ class SettingsStore implements ProfileStore {
       _diagnosticsKey,
       jsonEncode(retained.map((item) => item.toJson()).toList()),
     );
-  }
+  });
+}
+
+typedef CancelCheck = bool Function();
+
+abstract final class PowerTiming {
+  static const probe = Duration(seconds: 2);
+  static const interval = Duration(seconds: 2);
+  static const wake = Duration(seconds: 90);
+  static const shutdown = Duration(seconds: 60);
+  static const packets = 3;
+  static const packetDelay = Duration(milliseconds: 250);
 }
 
 /// Minimal network operations required by the controller.
@@ -314,12 +468,25 @@ class SettingsStore implements ProfileStore {
 /// TCP connection". It is not authentication and must not be presented as a
 /// server identity check.
 abstract class NetworkGateway {
-  Future<bool> isReachable(ServerProfile profile);
-  Future<void> wake(ServerProfile profile);
+  Future<bool> isReachable(
+    ServerProfile profile, {
+    Duration timeout = PowerTiming.probe,
+  });
+  Future<void> wake(
+    ServerProfile profile, {
+    required CancelCheck isCancelled,
+    required void Function() onSent,
+  });
 }
 
 /// Socket implementation for reachability probes and Wake-on-LAN broadcasts.
 class NetworkService implements NetworkGateway {
+  NetworkService({Future<RawDatagramSocket> Function()? bindSocket})
+    : _bindSocket =
+          bindSocket ??
+          (() => RawDatagramSocket.bind(InternetAddress.anyIPv4, 0));
+  final Future<RawDatagramSocket> Function() _bindSocket;
+
   /// Constructs the standard 102-byte WOL packet: six `FF` bytes followed by
   /// the target MAC address repeated sixteen times.
   Uint8List magicPacket(MacAddress mac) {
@@ -333,12 +500,15 @@ class NetworkService implements NetworkGateway {
   @override
   /// Performs a short TCP probe; expected timeouts and refused ports are simply
   /// reported as offline instead of producing a user-visible exception.
-  Future<bool> isReachable(ServerProfile profile) async {
+  Future<bool> isReachable(
+    ServerProfile profile, {
+    Duration timeout = PowerTiming.probe,
+  }) async {
     try {
       final socket = await Socket.connect(
         profile.host,
         profile.sshPort,
-        timeout: const Duration(seconds: 2),
+        timeout: timeout,
       );
       socket.destroy();
       return true;
@@ -354,7 +524,11 @@ class NetworkService implements NetworkGateway {
   ///
   /// No background retry is scheduled; the controller owns visible polling and
   /// cancellation after this foreground action returns.
-  Future<void> wake(ServerProfile profile) async {
+  Future<void> wake(
+    ServerProfile profile, {
+    required CancelCheck isCancelled,
+    required void Function() onSent,
+  }) async {
     final wol = profile.wakeOnLan;
     if (wol == null) {
       throw const ServergyError(
@@ -369,19 +543,23 @@ class NetworkService implements NetworkGateway {
         code: 'invalid_broadcast',
       );
     }
-    final socket = await RawDatagramSocket.bind(InternetAddress.anyIPv4, 0);
+    if (isCancelled()) return;
+    final socket = await _bindSocket();
     try {
       socket.broadcastEnabled = true;
       final packet = magicPacket(wol.mac);
-      for (var attempt = 0; attempt < 3; attempt++) {
+      for (var attempt = 0; attempt < PowerTiming.packets; attempt++) {
+        if (isCancelled()) return;
         if (socket.send(packet, target, wol.port) != packet.length) {
           throw const ServergyError(
             'Wake-on-LAN konnte nicht gesendet werden. Prüfe das Heimnetz.',
             code: 'wol_send_failed',
           );
         }
-        if (attempt < 2)
-          await Future<void>.delayed(const Duration(milliseconds: 250));
+        if (attempt == 0) onSent();
+        if (attempt + 1 < PowerTiming.packets && !isCancelled()) {
+          await Future<void>.delayed(PowerTiming.packetDelay);
+        }
       }
     } on SocketException {
       throw const ServergyError(
@@ -666,21 +844,26 @@ int? _prefixLength(int mask) {
 /// The gateway intentionally exposes no arbitrary command runner. Every
 /// command in [SshService] is a constant controlled by the application.
 abstract class SshGateway {
-  Future<void> test(
+  Future<HostKeyTrust> test(
     ServerProfile profile,
     SshCredentials credentials, {
     required Future<bool> Function(String fingerprint) onUnknownHostKey,
+    required CancelCheck isCancelled,
+    bool draft = false,
   });
   Future<void> poweroff(
     ServerProfile profile,
     SshCredentials credentials, {
     required Future<bool> Function(String fingerprint) onUnknownHostKey,
+    required CancelCheck isCancelled,
+    required void Function() onDispatch,
   });
   Future<WakeOnLanCandidate> inspectWakeOnLan(
     ServerProfile profile,
     SshCredentials credentials, {
     required String broadcast,
     required Future<bool> Function(String fingerprint) onUnknownHostKey,
+    required CancelCheck isCancelled,
   });
 }
 
@@ -723,13 +906,22 @@ class SshService implements SshGateway, ServerProvisioningGateway {
   @override
   /// Verifies a connection with a harmless, fixed response rather than opening
   /// an interactive shell or accepting a command from the UI.
-  Future<void> test(
+  Future<HostKeyTrust> test(
     ServerProfile profile,
     SshCredentials credentials, {
     required Future<bool> Function(String fingerprint) onUnknownHostKey,
+    required CancelCheck isCancelled,
+    bool draft = false,
   }) async {
-    final client = await _connect(profile, credentials, onUnknownHostKey);
+    final (client, verifiedKey) = await _connect(
+      profile,
+      credentials,
+      onUnknownHostKey,
+      isCancelled,
+      draft: draft,
+    );
     try {
+      _checkActive(isCancelled);
       final result = await client.runWithResult('printf servergy-ok');
       if (result.exitCode != 0 || utf8.decode(result.stdout) != 'servergy-ok') {
         throw const ServergyError(
@@ -737,6 +929,7 @@ class SshService implements SshGateway, ServerProvisioningGateway {
           code: 'ssh_command_failed',
         );
       }
+      return verifiedKey;
     } finally {
       await client.close();
     }
@@ -750,9 +943,18 @@ class SshService implements SshGateway, ServerProvisioningGateway {
     ServerProfile profile,
     SshCredentials credentials, {
     required Future<bool> Function(String fingerprint) onUnknownHostKey,
+    required CancelCheck isCancelled,
+    required void Function() onDispatch,
   }) async {
-    final client = await _connect(profile, credentials, onUnknownHostKey);
+    final (client, _) = await _connect(
+      profile,
+      credentials,
+      onUnknownHostKey,
+      isCancelled,
+    );
     try {
+      _checkActive(isCancelled);
+      onDispatch();
       final result = await client.runWithResult(
         'sudo -n /usr/local/sbin/servergy-poweroff',
       );
@@ -798,7 +1000,12 @@ class SshService implements SshGateway, ServerProvisioningGateway {
       );
     }
 
-    final client = await _connect(profile, credentials, onUnknownHostKey);
+    final (client, _) = await _connect(
+      profile,
+      credentials,
+      onUnknownHostKey,
+      isCancelled,
+    );
     SftpClient? sftp;
     String? stagingDirectory;
     try {
@@ -812,6 +1019,7 @@ class SshService implements SshGateway, ServerProvisioningGateway {
       sftp = await client.sftp();
       final home = await sftp.absolute('.');
       stagingDirectory = '$home/.servergy-provisioning-${_stagingNonce()}';
+      _ensureProvisioningActive(isCancelled);
       await sftp.mkdir(
         stagingDirectory,
         SftpFileAttrs(
@@ -828,30 +1036,33 @@ class SshService implements SshGateway, ServerProvisioningGateway {
           ),
         ),
       );
+      _ensureProvisioningActive(isCancelled);
       await _uploadStagedFile(
         sftp,
         '$stagingDirectory/helper',
         ServergyProvisioningPayload.helper,
       );
+      _ensureProvisioningActive(isCancelled);
       await _uploadStagedFile(
         sftp,
         '$stagingDirectory/service',
         ServergyProvisioningPayload.service,
       );
+      _ensureProvisioningActive(isCancelled);
       await _uploadStagedFile(
         sftp,
         '$stagingDirectory/sudoers',
         ServergyProvisioningPayload.sudoersFor(username),
       );
-      _ensureProvisioningActive(isCancelled);
-
       // Check sudoers before placing it below /etc. A syntax error must never
       // be allowed to make a system's sudo configuration harder to recover.
+      _ensureProvisioningActive(isCancelled);
       await _requireSudo(client, sudoPassword, [
         '/usr/sbin/visudo',
         '-cf',
         '$stagingDirectory/sudoers',
       ]);
+      _ensureProvisioningActive(isCancelled);
       await _requireSudo(client, sudoPassword, [
         '/usr/bin/install',
         '-o',
@@ -863,6 +1074,7 @@ class SshService implements SshGateway, ServerProvisioningGateway {
         '$stagingDirectory/helper',
         ServergyProvisioningPayload.helperPath,
       ]);
+      _ensureProvisioningActive(isCancelled);
       await _requireSudo(client, sudoPassword, [
         '/usr/bin/install',
         '-o',
@@ -874,6 +1086,7 @@ class SshService implements SshGateway, ServerProvisioningGateway {
         '$stagingDirectory/service',
         ServergyProvisioningPayload.servicePath,
       ]);
+      _ensureProvisioningActive(isCancelled);
       await _requireSudo(client, sudoPassword, const [
         '/usr/bin/systemctl',
         'daemon-reload',
@@ -881,6 +1094,7 @@ class SshService implements SshGateway, ServerProvisioningGateway {
       _ensureProvisioningActive(isCancelled);
 
       await _verifyInstalledPayload(client, sudoPassword);
+      _ensureProvisioningActive(isCancelled);
       await _requireSudo(client, sudoPassword, [
         '/usr/bin/install',
         '-o',
@@ -892,6 +1106,7 @@ class SshService implements SshGateway, ServerProvisioningGateway {
         '$stagingDirectory/sudoers',
         ServergyProvisioningPayload.sudoersPath,
       ]);
+      _ensureProvisioningActive(isCancelled);
       await _requireSudo(client, sudoPassword, const [
         '/usr/sbin/visudo',
         '-cf',
@@ -931,7 +1146,12 @@ class SshService implements SshGateway, ServerProvisioningGateway {
         code: 'removal_password_required',
       );
     }
-    final client = await _connect(profile, credentials, onUnknownHostKey);
+    final (client, _) = await _connect(
+      profile,
+      credentials,
+      onUnknownHostKey,
+      isCancelled,
+    );
     try {
       _ensureProvisioningActive(isCancelled);
       await _requireSudo(client, sudoPassword, const [
@@ -944,19 +1164,21 @@ class SshService implements SshGateway, ServerProvisioningGateway {
         '-f',
         ServergyProvisioningPayload.helperPath,
       ], removal: true);
+      _ensureProvisioningActive(isCancelled);
       await _requireSudo(client, sudoPassword, const [
         '/usr/bin/rm',
         '-f',
         ServergyProvisioningPayload.servicePath,
       ], removal: true);
+      _ensureProvisioningActive(isCancelled);
       await _requireSudo(client, sudoPassword, const [
         '/usr/bin/systemctl',
         'daemon-reload',
       ], removal: true);
-      _ensureProvisioningActive(isCancelled);
       // Remove the permission last. This operation intentionally requires a
       // normally sudo-capable administrator and never relies on the narrow
       // Servergy rule that is about to be deleted.
+      _ensureProvisioningActive(isCancelled);
       await _requireSudo(client, sudoPassword, const [
         '/usr/bin/rm',
         '-f',
@@ -982,9 +1204,16 @@ class SshService implements SshGateway, ServerProvisioningGateway {
     SshCredentials credentials, {
     required String broadcast,
     required Future<bool> Function(String fingerprint) onUnknownHostKey,
+    required CancelCheck isCancelled,
   }) async {
-    final client = await _connect(profile, credentials, onUnknownHostKey);
+    final (client, _) = await _connect(
+      profile,
+      credentials,
+      onUnknownHostKey,
+      isCancelled,
+    );
     try {
+      _checkActive(isCancelled);
       // This is a constant Debian/Linux command. No user-provided host,
       // interface, path, or argument becomes part of the remote command.
       final result = await client.runWithResult(_wakeOnLanInspectCommand);
@@ -1162,11 +1391,13 @@ class SshService implements SshGateway, ServerProvisioningGateway {
   ///
   /// The callback is reached only on first trust. A stored key mismatch throws
   /// before authentication succeeds, which blocks a possible changed endpoint.
-  Future<SSHClient> _connect(
+  Future<(SSHClient, HostKeyTrust)> _connect(
     ServerProfile profile,
     SshCredentials credentials,
     Future<bool> Function(String fingerprint) onUnknownHostKey,
-  ) async {
+    CancelCheck isCancelled, {
+    bool draft = false,
+  }) async {
     List<SSHKeyPair>? identities;
     if (credentials.hasKey) {
       try {
@@ -1181,12 +1412,20 @@ class SshService implements SshGateway, ServerProvisioningGateway {
         );
       }
     }
+    _checkActive(isCancelled);
     final stored = await _store.hostKeyFor(profile);
+    _checkActive(isCancelled);
+    late HostKeyTrust verifiedKey;
+    ServergyError? identityError;
     final socket = await SSHSocket.connect(
       profile.host,
       profile.sshPort,
       timeout: const Duration(seconds: 8),
     );
+    if (isCancelled()) {
+      await socket.close();
+      _checkActive(isCancelled);
+    }
     final client = SSHClient(
       socket,
       username: profile.username,
@@ -1199,31 +1438,52 @@ class SshService implements SshGateway, ServerProvisioningGateway {
       onVerifyHostKey: (type, fingerprint) async {
         // dartssh2 already provides ASCII text in OpenSSH's SHA256: format.
         final canonical = utf8.decode(fingerprint);
+        if (isCancelled()) return false;
         if (stored == null) {
-          final trusted = await onUnknownHostKey('$type $canonical');
-          if (trusted) {
-            await _store.trustHostKey(
-              profile,
-              HostKeyTrust(
-                scope: '${profile.host.toLowerCase()}:${profile.sshPort}',
-                algorithm: type,
-                fingerprint: canonical,
-              ),
+          if (!await onUnknownHostKey('$type $canonical') || isCancelled()) {
+            identityError = const ServergyError(
+              'Prüfung abgebrochen.',
+              code: 'host_key_declined',
             );
+            return false;
           }
-          return trusted;
+          verifiedKey = HostKeyTrust(
+            scope: '${profile.host.toLowerCase()}:${profile.sshPort}',
+            algorithm: type,
+            fingerprint: canonical,
+          );
+          return true;
         }
+        verifiedKey = stored;
         if (stored.algorithm != type || stored.fingerprint != canonical) {
-          throw const ServergyError(
+          identityError = const ServergyError(
             'Der SSH-Host-Key hat sich geändert. Verbindung blockiert; vergleiche den Fingerprint.',
             code: 'host_key_changed',
           );
+          return false;
         }
         return true;
       },
     );
-    await client.authenticated;
-    return client;
+    try {
+      await client.authenticated;
+      _checkActive(isCancelled);
+      // A setup draft publishes its key only with the verified credentials.
+      if (!draft && stored == null) {
+        await _store.trustHostKey(profile, verifiedKey);
+      }
+      return (client, verifiedKey);
+    } catch (_) {
+      await client.close();
+      if (identityError case final error?) throw error;
+      rethrow;
+    }
+  }
+
+  void _checkActive(CancelCheck isCancelled) {
+    if (isCancelled()) {
+      throw const ServergyError('Aktion abgebrochen.', code: 'cancelled');
+    }
   }
 }
 

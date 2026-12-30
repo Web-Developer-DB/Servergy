@@ -133,12 +133,19 @@ class _FakeProvisioningSsh implements SshGateway, ServerProvisioningGateway {
   String? receivedRemovalPassword;
 
   @override
-  Future<void> test(
+  Future<HostKeyTrust> test(
     ServerProfile profile,
     SshCredentials credentials, {
     required Future<bool> Function(String fingerprint) onUnknownHostKey,
+    required CancelCheck isCancelled,
+    bool draft = false,
   }) async {
     testCalls++;
+    return HostKeyTrust(
+      scope: '${profile.host.toLowerCase()}:${profile.sshPort}',
+      algorithm: 'ssh-ed25519',
+      fingerprint: 'SHA256:test',
+    );
   }
 
   @override
@@ -172,6 +179,8 @@ class _FakeProvisioningSsh implements SshGateway, ServerProvisioningGateway {
     ServerProfile profile,
     SshCredentials credentials, {
     required Future<bool> Function(String fingerprint) onUnknownHostKey,
+    required CancelCheck isCancelled,
+    required void Function() onDispatch,
   }) => throw UnimplementedError();
 
   @override
@@ -180,6 +189,7 @@ class _FakeProvisioningSsh implements SshGateway, ServerProvisioningGateway {
     SshCredentials credentials, {
     required String broadcast,
     required Future<bool> Function(String fingerprint) onUnknownHostKey,
+    required CancelCheck isCancelled,
   }) => throw UnimplementedError();
 }
 
@@ -194,16 +204,10 @@ class _MemoryStore implements ProfileStore {
   Future<void> addDiagnostic(DiagnosticEvent event) async {}
 
   @override
-  Future<void> clearHostKey() async {}
-
-  @override
   Future<void> deleteConnection() async {}
 
   @override
   Future<List<DiagnosticEvent>> diagnostics() async => const [];
-
-  @override
-  Future<bool> hasPassword() async => _storedPassword?.isNotEmpty ?? false;
 
   @override
   Future<HostKeyTrust?> hostKeyFor(ServerProfile profile) async => null;
@@ -221,14 +225,15 @@ class _MemoryStore implements ProfileStore {
   Future<String?> privateKey() async => null;
 
   @override
-  Future<void> savePrivateKey(String? pem) async {}
+  Future<void> saveWakeSettings(ServerProfile profile) async {}
 
   @override
-  Future<void> saveProfile(ServerProfile profile) async {}
+  Future<void> commitConnection(
+    ServerProfile profile,
+    String credential,
+    HostKeyTrust trust,
+  ) async {}
 
   @override
   Future<void> trustHostKey(ServerProfile profile, HostKeyTrust trust) async {}
-
-  @override
-  Future<void> updatePassword(SecretUpdate update) async {}
 }

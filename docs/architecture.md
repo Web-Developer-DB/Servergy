@@ -85,19 +85,33 @@ Das öffentliche Profil enthält keine Zugangsdaten:
 }
 ~~~
 
-`wakeOnLan` ist optional. V1-Profile werden weiterhin eingelesen; die alten
-WOL-Felder werden in das verschachtelte V3-Modell übernommen. Unlesbare Daten
-führen zu einem leeren Einrichtungszustand und nicht zu einem App-Absturz.
+`wakeOnLan` ist optional. Der Profilparser kann weiterhin die alten flachen
+WOL-Felder lesen. Profile der Versionen 1 bis 3 bleiben bis zur nächsten
+erfolgreichen SSH-Prüfung mit Speichern unter ihren bisherigen Schlüsseln
+lesbar. Das Ändern der WOL-Einstellungen lässt die Zugangsdaten unverändert.
 
-Im Secure Storage liegen getrennt:
+### Aktivierung einer Verbindung
 
-- `servergy.password.v1`: gespeichertes SSH-Passwort
-- `servergy.private-key.v1`: importierter privater Schlüssel
-- `servergy.host-key.v3`: Host-/Port-Scope, Algorithmus und SHA-256-Fingerprint
+`servergy.connection.v4` enthält das öffentliche V3-Profil und ein Feld
+`slot` mit dem Wert `a` oder `b`. Im sicheren Speicher erhalten die Schlüssel
+`servergy.password.v1` oder `servergy.private-key.v1` sowie
+`servergy.host-key.v3` den entsprechenden Zusatz `.a` oder `.b`.
 
-Der Schreibvorgang für Passwörter verwendet `SecretUpdate.keep`, `replace` oder
-`delete`. So muss ein vorhandenes Passwort niemals aus der UI gelesen oder
-angezeigt werden.
+1. Beim Einrichten prüft der SSH-Dienst den Entwurf und gibt den bestätigten
+   Host-Key zurück. Das bisherige Vertrauen bleibt bis zur Aktivierung gültig.
+2. `SettingsStore.commitConnection` schreibt nur das geprüfte Passwort oder
+   den geprüften privaten Schlüssel und den Host-Key in den inaktiven Bereich.
+   Der Dienst liest die Werte zur Kontrolle zurück. Die Passphrase bleibt im
+   Arbeitsspeicher.
+3. Ein einzelner Schreibvorgang veröffentlicht das Profil mit dem Verweis auf
+   die vorbereiteten Daten. Währenddessen ist der Abbruch gesperrt.
+4. Erst danach bereinigt der Dienst die früheren Einträge. Beim Laden versucht
+   er die Bereinigung erneut. Die Diagnosehistorie bleibt davon getrennt.
+
+Die Reihenfolge schützt bei fehlgeschlagenen Einzeloperationen. Die beiden
+Plattformdienste bieten keine gemeinsame Transaktion bei einem Stromausfall.
+Nach der Übernahme in V4 können frühere App-Versionen die neue Zuordnung
+nicht lesen.
 
 ## SSH-Vertrauen
 
@@ -162,7 +176,16 @@ UDP-Port.
 4. Erst nach dieser Bestätigung prüft die App höchstens 60 Sekunden lang, ob der
    SSH-Port verschwunden ist.
 
+Die Fristen von 90 und 60 Sekunden umfassen Pausen und TCP-Prüfungen.
+Eine neue Aktion macht ältere Statusabfragen ungültig. Vor jedem WOL-Paket
+und unmittelbar vor dem SSH-Ausschaltbefehl prüft der Dienst den Abbruch.
+Bereits versandte Aufträge kann die App nicht zurückholen. Die Schaltfläche
+beendet anschließend die Überwachung und verhindert ausstehende WOL-Pakete.
+
 ## Diagnose
+
+Schreibvorgänge werden der Reihe nach ausgeführt. Fehler beim Speichern oder
+Lesen der Diagnose lassen das Ergebnis der Serveraktion unverändert.
 
 Ein Diagnoseereignis enthält nur Zeitpunkt, Aktion, Erfolg, technischen Code und
 Dauer. Es gibt maximal 50 Einträge. Host, Port, Benutzername, MAC, Passwort,

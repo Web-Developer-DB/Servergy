@@ -68,18 +68,19 @@ Die folgenden Werte dürfen niemals in `ServerProfile.toJson`,
 Diagnosen in `SharedPreferencesAsync`; Passwort, privater Schlüssel und
 Host-Key-Vertrauen liegen separat im `FlutterSecureStorage`.
 
-`SecretUpdate` ist wichtig für Edit-Formulare: `keep` bedeutet „vorhandenes
-Geheimnis nicht lesen und nicht verändern“, `replace` speichert ein neues und
-`delete` entfernt es. Ein leeres Passwortfeld ist nicht automatisch ein
-Löschbefehl.
+Bei einem leeren Passwortfeld verwendet der Controller mit `SecretUpdate.keep`
+das bisherige Passwort für die SSH-Prüfung. Das Formular erhält diesen Wert
+nie. Beim Wechsel der Anmeldemethode verwirft der Assistent die nicht mehr
+verwendeten Eingaben. Nur die geprüfte Anmeldemethode wird zusammen mit dem
+bestätigten Host-Key [aktiviert](architecture.md#aktivierung-einer-verbindung).
 
 ## Vertrauens- und Sicherheitsgrenzen
 
 ```text
 Discovery result  -- candidate only -->  setup form
 setup form        -- SSH test ------->  host-key dialog
-user accepts key  -- scoped trust --->  secure storage (host:port)
-successful SSH    -- then only ------>  profile + selected secret saved
+user accepts key  -- scoped trust --->  draft (host:port)
+successful SSH    -- commit --------->  profile + selected secret + trust
 ```
 
 Ein mDNS- oder TCP-Scan beweist niemals, welches Gerät gefunden wurde. Der
@@ -105,8 +106,11 @@ sofort beenden, verhindert aber zuverlässig späte Statusüberschreibungen.
 | Herunterfahren | Offline prüfen → fester Helper → TCP-Polling | 60 Sekunden |
 | Discovery | Scope bestimmen → mDNS + TCP-Batches | /24 maximal, 24 parallele TCP-Probes |
 
-Alle Netzwerkaktionen werden erst durch sichtbare Nutzerinteraktion gestartet.
-Es gibt keinen Hintergrunddienst und keine stillen Wiederholungen.
+Beim Start prüft die App einmal die TCP-Erreichbarkeit eines gespeicherten
+Profils. Weitere Aktionen startet der Benutzer. Die Zeitlimits für Start und
+Shutdown gelten für das Polling einschließlich der TCP-Verbindungsversuche.
+`test/connection_regression_test.dart` prüft diese Abläufe mit simulierter Zeit
+und ersetzt die Netzwerkdienste und Speicherplugins durch Testimplementierungen.
 
 ## SSH und Provisioning
 

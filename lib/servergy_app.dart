@@ -360,7 +360,7 @@ class HomeScreen extends ConsumerWidget {
                 _StatusCard(state: state),
                 const SizedBox(height: 28),
                 if (profile == null)
-                  const _SetupCallout()
+                  _SetupCallout(busy: state.busy)
                 else
                   _Actions(profile: profile, state: state),
               ],
@@ -401,14 +401,22 @@ class _StatusCard extends ConsumerWidget {
       ServerStatus.waking => (
         Icons.wifi_tethering_rounded,
         scheme.tertiary,
-        'Startsignal wurde gesendet',
-        'Warte, bis der Server erreichbar ist',
+        state.dispatched
+            ? 'Startsignal wurde gesendet'
+            : 'Serverstatus wird geprüft',
+        state.dispatched
+            ? 'Warte, bis der Server erreichbar ist'
+            : 'Einen Moment bitte',
       ),
       ServerStatus.shuttingDown => (
         Icons.keyboard_double_arrow_down_rounded,
         scheme.tertiary,
-        'Server wird heruntergefahren',
-        'Die Verbindung wird gleich getrennt',
+        state.dispatched
+            ? 'Server wird heruntergefahren'
+            : 'Serverstatus wird geprüft',
+        state.dispatched
+            ? 'Die Verbindung wird gleich getrennt'
+            : 'Einen Moment bitte',
       ),
       ServerStatus.checking => (
         Icons.sync_rounded,
@@ -514,14 +522,20 @@ class _StatusCard extends ConsumerWidget {
                 const LinearProgressIndicator(
                   borderRadius: BorderRadius.all(Radius.circular(99)),
                 ),
-                const SizedBox(height: 10),
-                TextButton.icon(
-                  onPressed: ref
-                      .read(controllerProvider.notifier)
-                      .cancelOperation,
-                  icon: const Icon(Icons.close_rounded),
-                  label: const Text('Aktion abbrechen'),
-                ),
+                if (!state.locked) ...[
+                  const SizedBox(height: 10),
+                  TextButton.icon(
+                    onPressed: ref
+                        .read(controllerProvider.notifier)
+                        .cancelOperation,
+                    icon: const Icon(Icons.close_rounded),
+                    label: Text(
+                      state.dispatched
+                          ? 'Statusprüfung beenden'
+                          : 'Aktion abbrechen',
+                    ),
+                  ),
+                ],
               ],
             ],
           ),
@@ -533,7 +547,8 @@ class _StatusCard extends ConsumerWidget {
 
 /// First-run card that starts setup only after an explicit tap.
 class _SetupCallout extends StatelessWidget {
-  const _SetupCallout();
+  const _SetupCallout({required this.busy});
+  final bool busy;
   @override
   Widget build(BuildContext context) => Container(
     decoration: BoxDecoration(
@@ -566,7 +581,7 @@ class _SetupCallout extends StatelessWidget {
           ),
           const SizedBox(height: 22),
           FilledButton.icon(
-            onPressed: () => _open(context, const SetupScreen()),
+            onPressed: busy ? null : () => _open(context, const SetupScreen()),
             icon: const Icon(Icons.add_rounded),
             label: const Text('Homeserver einrichten'),
           ),
@@ -730,12 +745,12 @@ Future<void> _confirmShutdown(
       ],
     ),
   );
-  if (yes ?? false)
-    await controller.shutdown(
-      (request) => _askCredentials(context, request),
-      (fingerprint) => _confirmTrust(context, fingerprint),
-    );
-  if (context.mounted && _canPrepareServer(controller.lastErrorCode)) {
+  if (yes != true || !context.mounted) return;
+  final errorCode = await controller.shutdown(
+    (request) => _askCredentials(context, request),
+    (fingerprint) => _confirmTrust(context, fingerprint),
+  );
+  if (context.mounted && _canPrepareServer(errorCode)) {
     await _offerServerPreparation(context, controller);
   }
 }
@@ -1111,6 +1126,7 @@ class SettingsScreen extends ConsumerWidget {
                     'Starte den sicheren Einrichtungsassistenten.',
                   ),
                   trailing: const Icon(Icons.chevron_right_rounded),
+                  enabled: !state.busy,
                   onTap: () => _open(context, const SetupScreen()),
                 ),
               ],
@@ -1121,6 +1137,7 @@ class SettingsScreen extends ConsumerWidget {
               children: [
                 ListTile(
                   leading: const Icon(Icons.dns_outlined),
+                  enabled: !state.busy,
                   title: const Text('Serververbindung'),
                   subtitle: Text(
                     '${profile.name} · ${profile.host}:${profile.sshPort}',
@@ -1137,6 +1154,7 @@ class SettingsScreen extends ConsumerWidget {
               children: [
                 ListTile(
                   leading: const Icon(Icons.wifi_tethering_rounded),
+                  enabled: !state.busy,
                   title: const Text('Wake-on-LAN'),
                   subtitle: Text(
                     profile.canWake
@@ -1150,6 +1168,7 @@ class SettingsScreen extends ConsumerWidget {
                 const Divider(height: 1),
                 ListTile(
                   leading: const Icon(Icons.admin_panel_settings_outlined),
+                  enabled: !state.busy,
                   title: const Text('Sicheres Herunterfahren'),
                   subtitle: const Text(
                     'Servergy-Helper auf dem Server verwalten',
@@ -1214,8 +1233,15 @@ class SettingsScreen extends ConsumerWidget {
                     if (!await _confirmConnectionDeletion(context) ||
                         !context.mounted)
                       return;
-                    await controller.deleteConnection();
-                    if (context.mounted) Navigator.pop(context);
+                    final deleted = await controller.deleteConnection();
+                    if (!context.mounted) return;
+                    final notice = controller.lastNotice;
+                    controller.clearNotice();
+                    if (notice != null)
+                      ScaffoldMessenger.of(
+                        context,
+                      ).showSnackBar(SnackBar(content: Text(notice)));
+                    if (deleted) Navigator.pop(context);
                   },
                 ),
               ],
@@ -1583,6 +1609,49 @@ class _SetupScreenState extends ConsumerState<SetupScreen> {
   var _passwordObscured = true;
   var _configureWake = false;
   var _connectionVerified = false;
+  String? _feedback;
+  int _run = 0;
+  bool _working = false;
+
+  /// Ignore completions from a previous attempt, even if the user has already
+  /// retried. A cancelled OS socket may complete after a new form was opened.
+  Future<T?> _runSetup<T>(Future<T> Function(ServerController) work) async {
+    final controller = ref.read(controllerProvider.notifier);
+    if (_working || ref.read(controllerProvider).busy) return null;
+    final run = ++_run;
+    setState(() {
+      _working = true;
+      _feedback = null;
+    });
+    final result = await work(controller);
+    if (!mounted || run != _run) return null;
+    final next = ref.read(controllerProvider);
+    final feedback =
+        next.error ??
+        ((result == false || result == null) ? next.message : null);
+    controller.clearNotice();
+    setState(() {
+      _working = false;
+      _feedback = feedback;
+    });
+    if (feedback != null && _stepScrollController.hasClients) {
+      _stepScrollController.jumpTo(0);
+    }
+    return result;
+  }
+
+  void _cancelSetup() {
+    final controller = ref.read(controllerProvider.notifier);
+    if (!_working || ref.read(controllerProvider).locked) return;
+    _run++;
+    controller.cancelOperation();
+    controller.clearNotice();
+    setState(() {
+      _working = false;
+      _feedback = 'Prüfung abgebrochen.';
+    });
+  }
+
   String? _keyPem;
   String? _selectedCandidateKey;
   DiscoveredServer? _selectedCandidate;
@@ -1634,29 +1703,40 @@ class _SetupScreenState extends ConsumerState<SetupScreen> {
 
   @override
   Widget build(BuildContext context) {
-    final existing = ref.read(controllerProvider).profile != null;
-    return Scaffold(
-      appBar: AppBar(
-        title: Text(
-          existing ? 'Verbindung bearbeiten' : 'Homeserver einrichten',
+    final state = ref.watch(controllerProvider);
+    final existing = state.profile != null;
+    return PopScope(
+      canPop: !_working,
+      onPopInvokedWithResult: (popped, _) {
+        if (!popped && _working && state.busy && !state.locked) _cancelSetup();
+      },
+      child: Scaffold(
+        appBar: AppBar(
+          title: Text(
+            existing ? 'Verbindung bearbeiten' : 'Homeserver einrichten',
+          ),
         ),
-      ),
-      body: SafeArea(
-        top: false,
-        child: Form(
-          key: _form,
-          child: Column(
-            children: [
-              _SetupProgress(step: _step),
-              Expanded(
-                child: SingleChildScrollView(
-                  controller: _stepScrollController,
-                  padding: const EdgeInsets.fromLTRB(20, 24, 20, 16),
-                  child: _stepContent(),
+        body: SafeArea(
+          top: false,
+          child: Form(
+            key: _form,
+            child: Column(
+              children: [
+                _SetupProgress(step: _step),
+                Expanded(
+                  child: SingleChildScrollView(
+                    controller: _stepScrollController,
+                    padding: const EdgeInsets.fromLTRB(20, 24, 20, 16),
+                    child: AbsorbPointer(
+                      absorbing: _working,
+                      child: _stepContent(),
+                    ),
+                  ),
                 ),
-              ),
-              _setupControls(),
-            ],
+                if (_working) const LinearProgressIndicator(),
+                _setupControls(state),
+              ],
+            ),
           ),
         ),
       ),
@@ -1748,13 +1828,23 @@ class _SetupScreenState extends ConsumerState<SetupScreen> {
             color: Theme.of(context).colorScheme.onSurfaceVariant,
           ),
         ),
+        if (_feedback case final feedback?) ...[
+          const SizedBox(height: 16),
+          Semantics(
+            liveRegion: true,
+            child: Text(
+              feedback,
+              style: TextStyle(color: Theme.of(context).colorScheme.error),
+            ),
+          ),
+        ],
         const SizedBox(height: 28),
         content,
       ],
     );
   }
 
-  Widget _setupControls() => SafeArea(
+  Widget _setupControls(AppState state) => SafeArea(
     top: false,
     child: Container(
       padding: const EdgeInsets.fromLTRB(20, 12, 20, 16),
@@ -1768,8 +1858,12 @@ class _SetupScreenState extends ConsumerState<SetupScreen> {
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
           FilledButton(
-            onPressed: _continue,
+            onPressed: state.busy || _working ? null : _continue,
             child: Text(switch (_step) {
+              3 when _working =>
+                state.locked
+                    ? 'Verbindung wird gespeichert …'
+                    : 'SSH-Verbindung wird geprüft …',
               3 => 'Verbindung prüfen und speichern',
               4 => 'Einrichtung abschließen',
               _ => 'Weiter',
@@ -1777,10 +1871,12 @@ class _SetupScreenState extends ConsumerState<SetupScreen> {
           ),
           const SizedBox(height: 4),
           TextButton(
-            onPressed: _step == 0
+            onPressed: _working
+                ? (state.locked || !state.busy ? null : _cancelSetup)
+                : _step == 0
                 ? () => Navigator.pop(context)
                 : () => _goToStep(_step - 1),
-            child: Text(_step == 0 ? 'Abbrechen' : 'Zurück'),
+            child: Text(_working || _step == 0 ? 'Abbrechen' : 'Zurück'),
           ),
         ],
       ),
@@ -1803,7 +1899,21 @@ class _SetupScreenState extends ConsumerState<SetupScreen> {
       return;
     }
     if (target == _step) return;
-    setState(() => _step = target);
+    setState(() {
+      _feedback = null;
+      _step = target;
+    });
+  }
+
+  void _selectAuthentication(AuthenticationMode? value) {
+    if (value == null || value == _mode) return;
+    setState(() {
+      _mode = value;
+      _keyPem = null;
+      _password.clear();
+      _passwordObscured = true;
+      _connectionVerified = false;
+    });
   }
 
   Widget _authStep() => Column(
@@ -1813,10 +1923,7 @@ class _SetupScreenState extends ConsumerState<SetupScreen> {
         contentPadding: const EdgeInsets.symmetric(horizontal: 4),
         value: AuthenticationMode.keyPreferred,
         groupValue: _mode,
-        onChanged: (v) => setState(() {
-          _mode = v!;
-          _connectionVerified = false;
-        }),
+        onChanged: _selectAuthentication,
         title: const Text('SSH-Schlüssel (empfohlen)'),
         subtitle: Text(
           _keyPem == null
@@ -1844,10 +1951,7 @@ class _SetupScreenState extends ConsumerState<SetupScreen> {
         contentPadding: const EdgeInsets.symmetric(horizontal: 4),
         value: AuthenticationMode.passwordOnly,
         groupValue: _mode,
-        onChanged: (v) => setState(() {
-          _mode = v!;
-          _connectionVerified = false;
-        }),
+        onChanged: _selectAuthentication,
         title: const Text('Passwort'),
         subtitle: const Text(
           'Das Passwort wird nach dem Speichern sicher auf diesem Gerät hinterlegt.',
@@ -2117,6 +2221,7 @@ class _SetupScreenState extends ConsumerState<SetupScreen> {
   /// Copies, rather than persists, a discovery candidate into the form.
   void _applyCandidate(DiscoveredServer candidate) {
     setState(() {
+      _connectionVerified = false;
       _host.text = candidate.host;
       _sshPort.text = '${candidate.port}';
       _selectedCandidateKey = _candidateKey(candidate);
@@ -2254,8 +2359,10 @@ class _SetupScreenState extends ConsumerState<SetupScreen> {
   /// storage only after the later SSH verification succeeds.
   Future<void> _importKey() async {
     final file = await FilePicker.pickFile(type: FileType.any);
-    if (file == null) return;
+    if (file == null || !mounted) return;
     final bytes = await file.readAsBytes();
+    if (!mounted || _mode != AuthenticationMode.keyPreferred || _working)
+      return;
     try {
       final pem = utf8.decode(bytes);
       if (!pem.contains('PRIVATE KEY')) throw const FormatException();
@@ -2281,7 +2388,7 @@ class _SetupScreenState extends ConsumerState<SetupScreen> {
       if (_step == 2 &&
           _mode == AuthenticationMode.passwordOnly &&
           _password.text.isEmpty &&
-          ref.read(controllerProvider).profile == null) {
+          ref.read(controllerProvider).profile?.authenticationMode != _mode) {
         ScaffoldMessenger.of(context).showSnackBar(
           const SnackBar(content: Text('Gib ein SSH-Passwort ein.')),
         );
@@ -2290,7 +2397,7 @@ class _SetupScreenState extends ConsumerState<SetupScreen> {
       if (_step == 2 &&
           _mode == AuthenticationMode.keyPreferred &&
           _keyPem == null &&
-          ref.read(controllerProvider).profile == null) {
+          ref.read(controllerProvider).profile?.authenticationMode != _mode) {
         ScaffoldMessenger.of(context).showSnackBar(
           const SnackBar(
             content: Text('Wähle einen privaten SSH-Schlüssel aus.'),
@@ -2354,18 +2461,23 @@ class _SetupScreenState extends ConsumerState<SetupScreen> {
   Future<void> _verifyAndSaveSsh() async {
     try {
       final profile = _connectionProfile();
-      final saved = await ref
-          .read(controllerProvider.notifier)
-          .verifyAndSave(
-            profile,
-            passwordUpdate: _passwordUpdate(),
-            privateKeyPem: _keyPem,
-            credentials: (request) => _askCredentials(context, request),
-            trust: (fingerprint) => _confirmTrust(context, fingerprint),
-          );
-      if (saved && mounted) {
+      final saved = await _runSetup(
+        (controller) => controller.verifyAndSave(
+          profile,
+          passwordUpdate: _passwordUpdate(),
+          privateKeyPem: _mode == AuthenticationMode.keyPreferred
+              ? _keyPem
+              : null,
+          credentials: (request) => _askCredentials(context, request),
+          trust: (fingerprint) => _confirmTrust(context, fingerprint),
+        ),
+      );
+      if (saved == true && mounted) {
         setState(() {
           _connectionVerified = true;
+          _keyPem = null;
+          _password.clear();
+          _passwordObscured = true;
           _configureWake = profile.canWake;
           if (profile.wakeOnLan case final wake?) {
             _mac.text = '${wake.mac}';
@@ -2386,12 +2498,12 @@ class _SetupScreenState extends ConsumerState<SetupScreen> {
   /// Requests a WOL proposal through the already verified SSH connection; the
   /// user still sees and can edit the proposed values before saving.
   Future<void> _detectWakeOnLan() async {
-    final candidate = await ref
-        .read(controllerProvider.notifier)
-        .detectWakeOnLan(
-          (request) => _askCredentials(context, request),
-          (fingerprint) => _confirmTrust(context, fingerprint),
-        );
+    final candidate = await _runSetup(
+      (controller) => controller.detectWakeOnLan(
+        (request) => _askCredentials(context, request),
+        (fingerprint) => _confirmTrust(context, fingerprint),
+      ),
+    );
     if (candidate == null || !mounted) return;
     setState(() {
       _wakeCandidate = candidate;
@@ -2458,10 +2570,10 @@ class _SetupScreenState extends ConsumerState<SetupScreen> {
       ).showSnackBar(SnackBar(content: Text(error.message)));
       return;
     }
-    final saved = await ref
-        .read(controllerProvider.notifier)
-        .saveWakeOnLanSettings(settings);
-    if (saved && mounted) Navigator.pop(context);
+    final saved = await _runSetup(
+      (controller) => controller.saveWakeOnLanSettings(settings),
+    );
+    if (saved == true && mounted) Navigator.pop(context);
   }
 }
 

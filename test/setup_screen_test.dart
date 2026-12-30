@@ -645,13 +645,7 @@ class _MemoryProfileStore implements ProfileStore {
   Future<void> addDiagnostic(DiagnosticEvent event) async {}
 
   @override
-  Future<void> clearHostKey() async {}
-
-  @override
   Future<List<DiagnosticEvent>> diagnostics() async => const [];
-
-  @override
-  Future<bool> hasPassword() async => false;
 
   @override
   Future<HostKeyTrust?> hostKeyFor(ServerProfile profile) async => null;
@@ -666,16 +660,17 @@ class _MemoryProfileStore implements ProfileStore {
   Future<String?> privateKey() async => null;
 
   @override
-  Future<void> savePrivateKey(String? pem) async {}
+  Future<void> saveWakeSettings(ServerProfile profile) async {}
 
   @override
-  Future<void> saveProfile(ServerProfile profile) async {}
+  Future<void> commitConnection(
+    ServerProfile profile,
+    String credential,
+    HostKeyTrust trust,
+  ) async {}
 
   @override
   Future<void> trustHostKey(ServerProfile profile, HostKeyTrust trust) async {}
-
-  @override
-  Future<void> updatePassword(SecretUpdate update) async {}
 }
 
 class _MemoryAppearanceStore implements AppearanceStore {

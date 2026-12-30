@@ -1,7 +1,7 @@
 # Release-Checkliste
 
 - [ ] Paketversion `X.Y.Z+BUILD` und Git-Tag `vX.Y.Z` stimmen überein; für
-      Servergy 0.1.0 ist die Paketversion `0.1.0+8` und der Tag `v0.1.0`.
+      Servergy 0.1.0 ist die Paketversion `0.1.0+9` und der Tag `v0.1.0`.
 - [ ] `flutter analyze` und `flutter test` sind erfolgreich.
 - [ ] Android-Release-Build und Linux-x86_64-AppImage erfolgreich erstellt;
       App-Name und Servergy-Icon sind auf beiden Plattformen sichtbar.
